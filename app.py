@@ -1,0 +1,898 @@
+import streamlit as st
+import requests
+import pandas as pd
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone, timedelta
+
+st.set_page_config(
+    page_title="Binance Vadeli Long & Short Radarı",
+    page_icon="⚡",
+    layout="wide",
+)
+
+TR_TZ = timezone(timedelta(hours=3))
+
+STABLECOINS = {
+    "USDT", "USDC", "FDUSD", "TUSD", "USDE", "DAI", "BUSD", "USDP",
+    "PYUSD", "EUR", "EURI", "AEUR", "USD1", "RLUSD", "XUSD", "BFUSD",
+    "USDS", "CRVUSD", "GUSD", "FRAX", "LUSD", "USTC", "PAXG", "XAUT"
+}
+
+BINANCE_SPOT_ENDPOINTS = [
+    "https://data-api.binance.vision",
+    "https://api1.binance.com",
+    "https://api2.binance.com",
+    "https://api3.binance.com",
+    "https://api.binance.com",
+]
+
+
+def fmt_price(p: float) -> str:
+    if p >= 1000:
+        return f"${p:,.1f}"
+    if p >= 10:
+        return f"${p:,.2f}"
+    if p >= 0.1:
+        return f"${p:.4f}"
+    if p >= 0.001:
+        return f"${p:.5f}"
+    return f"${p:.7f}"
+
+
+def format_vol_option(val: float) -> str:
+    if val < 1:
+        return f"Min. {int(val * 1000)} Bin $"
+    return f"Min. {int(val)} Milyon $"
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_cmc_top500(api_key: str):
+    if not api_key or not api_key.strip():
+        return {}
+    url = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
+    headers = {
+        "Accepts": "application/json",
+        "X-CMC_PRO_API_KEY": api_key.strip(),
+    }
+    params = {"start": "1", "limit": "500", "convert": "USD"}
+    resp = requests.get(url, headers=headers, params=params, timeout=20)
+    if resp.status_code == 401:
+        raise ValueError("CoinMarketCap API anahtarı geçersiz görünüyor.")
+    resp.raise_for_status()
+    data = resp.json().get("data", [])
+    result = {}
+    for item in data:
+        sym = item["symbol"].upper()
+        if sym not in result:
+            result[sym] = {
+                "rank": item["cmc_rank"],
+                "name": item["name"],
+                "symbol": sym,
+            }
+    return result
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_working_binance_base():
+    for base in BINANCE_SPOT_ENDPOINTS:
+        try:
+            r = requests.get(f"{base}/api/v3/ping", timeout=5)
+            if r.status_code == 200:
+                return base
+        except Exception:
+            continue
+    raise ConnectionError("Binance veri sunucularına şu an ulaşılamadı.")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_binance_24h_usdt_tickers(base_url: str):
+    r = requests.get(f"{base_url}/api/v3/ticker/24hr", timeout=20)
+    r.raise_for_status()
+    tickers = {}
+    for item in r.json():
+        sym = item.get("symbol", "")
+        if not sym.endswith("USDT"):
+            continue
+        base_asset = sym[:-4].upper()
+        if base_asset in STABLECOINS or base_asset.endswith(("UP", "DOWN", "BULL", "BEAR")):
+            continue
+        try:
+            q_vol = float(item.get("quoteVolume", 0))
+            last_p = float(item.get("lastPrice", 0))
+            if q_vol > 0 and last_p > 0:
+                tickers[base_asset] = {
+                    "pair": sym,
+                    "quote_vol_m": q_vol / 1e6,
+                    "last_price": last_p,
+                    "price_chg_24h": float(item.get("priceChangePercent", 0)),
+                }
+        except Exception:
+            continue
+    return tickers
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_perp_funding_context():
+    """
+    Vadeli fonlama oranını (Funding Rate) önce Binance Futures üzerinden dener.
+    Bulut sunucusu bölge kısıtına (HTTP 451) takılırsa otomatik olarak
+    küresel erişimli Hyperliquid Perpetual verisine geçer.
+    """
+    funding_map = {}
+
+    # 1) Binance Futures Public Premium Index
+    try:
+        r = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex", timeout=4)
+        if r.status_code == 200:
+            for item in r.json():
+                sym = item.get("symbol", "")
+                if sym.endswith("USDT"):
+                    base = sym[:-4].upper()
+                    fr = float(item.get("lastFundingRate", 0)) * 100.0
+                    funding_map[base] = {"funding_8h_pct": fr, "oi_m": None}
+            if funding_map:
+                return funding_map, "Binance Futures"
+    except Exception:
+        pass
+
+    # 2) Hyperliquid Perpetuals (Küresel, anahtarsız)
+    try:
+        r = requests.post(
+            "https://api.hyperliquid.xyz/info",
+            json={"type": "metaAndAssetCtxs"},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            payload = r.json()
+            if isinstance(payload, list) and len(payload) == 2:
+                universe = payload[0].get("universe", [])
+                ctxs = payload[1]
+                for meta_u, ctx in zip(universe, ctxs):
+                    name = str(meta_u.get("name", "")).upper()
+                    # Hyperliquid fonlaması saatliktir; 8 saatlik standarta çeviriyoruz
+                    fr_1h = float(ctx.get("funding", 0))
+                    fr_8h_pct = fr_1h * 8.0 * 100.0
+                    oi_coins = float(ctx.get("openInterest", 0))
+                    mark_px = float(ctx.get("markPx", 0))
+                    oi_m = (oi_coins * mark_px) / 1e6
+                    funding_map[name] = {"funding_8h_pct": fr_8h_pct, "oi_m": round(oi_m, 2)}
+                if funding_map:
+                    return funding_map, "Hyperliquid Perp"
+    except Exception:
+        pass
+
+    return {}, "Sadece Mum & Hacim Verisi"
+
+
+def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def compute_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
+    prev_close = close.shift(1)
+    tr1 = high - low
+    tr2 = (high - prev_close).abs()
+    tr3 = (low - prev_close).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+
+def analyze_coin(
+    session: requests.Session,
+    base_url: str,
+    sym: str,
+    meta: dict,
+    ticker: dict,
+    funding_info: dict | None,
+):
+    try:
+        r = session.get(
+            f"{base_url}/api/v3/klines",
+            params={"symbol": ticker["pair"], "interval": "1h", "limit": 260},
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return None
+        raw = r.json()
+        if not isinstance(raw, list) or len(raw) < 120:
+            return None
+
+        # Son mum kapanmadığı için analizde kapanmış mumları kullanıyoruz
+        closed = raw[:-1]
+        current_price = float(raw[-1][4])
+
+        df_1h = pd.DataFrame(
+            [
+                {
+                    "open_time": int(k[0]),
+                    "open": float(k[1]),
+                    "high": float(k[2]),
+                    "low": float(k[3]),
+                    "close": float(k[4]),
+                    "base_vol": float(k[5]),
+                    "quote_vol": float(k[7]),
+                    "taker_buy_quote": float(k[10]),
+                }
+                for k in closed
+            ]
+        )
+
+        # --- 1 SAATLIK GOSTERGELER ---
+        df_1h["ema20"] = df_1h["close"].ewm(span=20, adjust=False).mean()
+        df_1h["ema50"] = df_1h["close"].ewm(span=50, adjust=False).mean()
+        df_1h["ema200"] = df_1h["close"].ewm(span=200, adjust=False).mean()
+        df_1h["rsi14"] = compute_rsi(df_1h["close"], 14)
+        df_1h["atr14"] = compute_atr(df_1h["high"], df_1h["low"], df_1h["close"], 14)
+
+        last_1h = df_1h.iloc[-1]
+        ema20_1h = float(last_1h["ema20"])
+        ema50_1h = float(last_1h["ema50"])
+        ema200_1h = float(last_1h["ema200"])
+        rsi_1h = float(last_1h["rsi14"])
+        atr_1h = float(last_1h["atr14"])
+
+        # 24 saatlik VWAP
+        last_24 = df_1h.tail(24)
+        typ_price = (last_24["high"] + last_24["low"] + last_24["close"]) / 3.0
+        vol_sum_24 = float(last_24["base_vol"].sum())
+        vwap_24h = float((typ_price * last_24["base_vol"]).sum() / vol_sum_24) if vol_sum_24 > 0 else current_price
+
+        # Hacim ve Alim/Satim Baskisi (24s ve Son 4s)
+        vol_24h_q = float(last_24["quote_vol"].sum())
+        buy_24h_q = float(last_24["taker_buy_quote"].sum())
+        sell_24h_q = max(0.0, vol_24h_q - buy_24h_q)
+        buy_ratio_24h = (buy_24h_q / vol_24h_q * 100.0) if vol_24h_q > 0 else 50.0
+
+        last_4 = df_1h.tail(4)
+        vol_4h_q = float(last_4["quote_vol"].sum())
+        buy_4h_q = float(last_4["taker_buy_quote"].sum())
+        buy_ratio_4h = (buy_4h_q / vol_4h_q * 100.0) if vol_4h_q > 0 else 50.0
+
+        avg_h_vol = vol_24h_q / 24.0
+        last_h_vol = float(last_1h["quote_vol"])
+        vol_mult = (last_h_vol / avg_h_vol) if avg_h_vol > 0 else 1.0
+
+        # --- 4 SAATLIK ANA TREND (1s mumlardan otomatik olusturulur) ---
+        n_4h = (len(df_1h) // 4) * 4
+        df_trim = df_1h.tail(n_4h).reset_index(drop=True)
+        grp = df_trim.index // 4
+        df_4h = df_trim.groupby(grp).agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+        )
+        df_4h["ema20"] = df_4h["close"].ewm(span=20, adjust=False).mean()
+        df_4h["ema50"] = df_4h["close"].ewm(span=50, adjust=False).mean()
+
+        last_4h = df_4h.iloc[-1]
+        close_4h = float(last_4h["close"])
+        ema20_4h = float(last_4h["ema20"])
+        ema50_4h = float(last_4h["ema50"])
+
+        if close_4h > ema50_4h and ema20_4h > ema50_4h:
+            trend_4h = "Yükseliş 🟢"
+        elif close_4h < ema50_4h and ema20_4h < ema50_4h:
+            trend_4h = "Düşüş 🔴"
+        else:
+            trend_4h = "Yatay 🟡"
+
+        dist_ema20_pct = ((current_price - ema20_1h) / ema20_1h * 100.0) if ema20_1h > 0 else 0.0
+        funding_pct = funding_info["funding_8h_pct"] if funding_info else None
+
+        # ==========================================================
+        # LONG PUANLAMA (0 - 100)
+        # ==========================================================
+        long_score = 0
+        long_checks = []
+
+        # 1) 4s Ana Trend (20p)
+        if close_4h > ema50_4h:
+            long_score += 12
+            if ema20_4h > ema50_4h:
+                long_score += 8
+                long_checks.append(("✅", "4s Ana Trend yukarı (Fiyat ve EMA20, EMA50 üstünde)"))
+            else:
+                long_checks.append(("🟡", "4s Fiyat EMA50 üstünde ama EMA20 henüz tam kesmedi"))
+        else:
+            long_checks.append(("❌", "4s Ana Trend düşüşte (Akıntıya karşı risk)"))
+
+        # 2) 1s Yapı (15p)
+        if current_price > ema200_1h and ema20_1h > ema50_1h:
+            long_score += 15
+            long_checks.append(("✅", "1s Yapı güçlü (EMA200 üstü ve EMA20 > EMA50)"))
+        elif current_price > ema200_1h or ema20_1h > ema50_1h:
+            long_score += 7
+            long_checks.append(("🟡", "1s Yapı kısmen pozitif"))
+        else:
+            long_checks.append(("❌", "1s Yapı zayıf (EMA200 altında)"))
+
+        # 3) VWAP & Giriş Konumu (20p)
+        if current_price >= vwap_24h:
+            long_score += 12
+            vwap_ok = True
+        else:
+            vwap_ok = False
+
+        if -0.5 <= dist_ema20_pct <= 3.5:
+            long_score += 8
+            pos_msg = f"EMA20'ye ideal mesafede ({dist_ema20_pct:+.1f}%)"
+        elif dist_ema20_pct > 6.0:
+            long_score -= 10
+            pos_msg = f"Tepeden çok açılmış ({dist_ema20_pct:+.1f}% — düzeltme riski)"
+        else:
+            pos_msg = f"EMA20 mesafesi: {dist_ema20_pct:+.1f}%"
+
+        if vwap_ok and -0.5 <= dist_ema20_pct <= 3.5:
+            long_checks.append(("✅", f"24s VWAP üzerinde ve {pos_msg}"))
+        elif vwap_ok:
+            long_checks.append(("🟡", f"24s VWAP üzerinde · {pos_msg}"))
+        else:
+            long_checks.append(("❌", f"24s VWAP altında · {pos_msg}"))
+
+        # 4) RSI Momentum (15p)
+        if 45 <= rsi_1h <= 68:
+            long_score += 15
+            long_checks.append(("✅", f"RSI ({rsi_1h:.1f}) ideal yükseliş bandında (45–68)"))
+        elif 68 < rsi_1h <= 74:
+            long_score += 5
+            long_checks.append(("🟡", f"RSI ({rsi_1h:.1f}) biraz ısınmış, dikkatli giriş"))
+        elif rsi_1h > 75:
+            long_score -= 10
+            long_checks.append(("❌", f"RSI ({rsi_1h:.1f}) aşırı alımda — tepeden yakalanma riski"))
+        else:
+            long_checks.append(("❌", f"RSI ({rsi_1h:.1f}) momentum zayıf"))
+
+        # 5) Hacim & Alıcı Baskısı (20p)
+        flow_pts = 0
+        if buy_ratio_4h >= 53.0:
+            flow_pts += 10
+        elif buy_ratio_4h >= 50.5:
+            flow_pts += 4
+        if buy_ratio_24h >= 51.5:
+            flow_pts += 5
+        if vol_mult >= 1.15:
+            flow_pts += 5
+        long_score += flow_pts
+        if flow_pts >= 15:
+            long_checks.append(("✅", f"Alıcı baskın (4s Alım %{buy_ratio_4h:.1f}, Hacim {vol_mult:.2f}x)"))
+        elif flow_pts >= 8:
+            long_checks.append(("🟡", f"Hacim/Alım orta düzeyde (4s Alım %{buy_ratio_4h:.1f})"))
+        else:
+            long_checks.append(("❌", f"Alıcı baskısı yetersiz (4s Alım %{buy_ratio_4h:.1f})"))
+
+        # 6) Fonlama Filtresi (10p)
+        if funding_pct is None:
+            long_score += 5
+            long_checks.append(("🟡", "Fonlama verisi yok (nötr değerlendirildi)"))
+        elif funding_pct <= 0.0:
+            long_score += 10
+            long_checks.append(("✅", f"Fonlama negatif ({funding_pct:+.4f}%) — Short Squeeze yakıtı"))
+        elif funding_pct <= 0.02:
+            long_score += 7
+            long_checks.append(("✅", f"Fonlama sağlıklı ({funding_pct:+.4f}%) — aşırı şişme yok"))
+        else:
+            long_score += 0
+            long_checks.append(("❌", f"Fonlama yüksek ({funding_pct:+.4f}%) — kalabalık Long riski"))
+
+        long_score = max(0, min(100, int(long_score)))
+
+        # ==========================================================
+        # SHORT PUANLAMA (0 - 100)
+        # ==========================================================
+        short_score = 0
+        short_checks = []
+
+        # 1) 4s Ana Trend (20p)
+        if close_4h < ema50_4h:
+            short_score += 12
+            if ema20_4h < ema50_4h:
+                short_score += 8
+                short_checks.append(("✅", "4s Ana Trend aşağı (Fiyat ve EMA20, EMA50 altında)"))
+            else:
+                short_checks.append(("🟡", "4s Fiyat EMA50 altında ama EMA20 henüz tam kesmedi"))
+        else:
+            short_checks.append(("❌", "4s Ana Trend yükselişte (Short için ters akıntı)"))
+
+        # 2) 1s Yapı (15p)
+        if current_price < ema200_1h and ema20_1h < ema50_1h:
+            short_score += 15
+            short_checks.append(("✅", "1s Yapı düşüş onaylı (EMA200 altı ve EMA20 < EMA50)"))
+        elif current_price < ema200_1h or ema20_1h < ema50_1h:
+            short_score += 7
+            short_checks.append(("🟡", "1s Yapı kısmen zayıf"))
+        else:
+            short_checks.append(("❌", "1s Yapı güçlü (EMA200 üstünde)"))
+
+        # 3) VWAP & Giriş Konumu (20p)
+        if current_price <= vwap_24h:
+            short_score += 12
+            svwap_ok = True
+        else:
+            svwap_ok = False
+
+        if -3.5 <= dist_ema20_pct <= 0.5:
+            short_score += 8
+            spos_msg = f"EMA20'ye ideal mesafede ({dist_ema20_pct:+.1f}%)"
+        elif dist_ema20_pct < -6.0:
+            short_score -= 10
+            spos_msg = f"Dipten çok düşmüş ({dist_ema20_pct:+.1f}% — tepki riski)"
+        else:
+            spos_msg = f"EMA20 mesafesi: {dist_ema20_pct:+.1f}%"
+
+        if svwap_ok and -3.5 <= dist_ema20_pct <= 0.5:
+            short_checks.append(("✅", f"24s VWAP altında ve {spos_msg}"))
+        elif svwap_ok:
+            short_checks.append(("🟡", f"24s VWAP altında · {spos_msg}"))
+        else:
+            short_checks.append(("❌", f"24s VWAP üzerinde · {spos_msg}"))
+
+        # 4) RSI Momentum (15p)
+        if 32 <= rsi_1h <= 55:
+            short_score += 15
+            short_checks.append(("✅", f"RSI ({rsi_1h:.1f}) ideal düşüş bandında (32–55)"))
+        elif 26 <= rsi_1h < 32:
+            short_score += 5
+            short_checks.append(("🟡", f"RSI ({rsi_1h:.1f}) biraz aşırı satıma yaklaşmış"))
+        elif rsi_1h < 25:
+            short_score -= 10
+            short_checks.append(("❌", f"RSI ({rsi_1h:.1f}) aşırı satımda — dipten Short açma riski"))
+        else:
+            short_checks.append(("❌", f"RSI ({rsi_1h:.1f}) hâlâ alıcı bölgesinde"))
+
+        # 5) Hacim & Satıcı Baskısı (20p)
+        sell_ratio_4h = 100.0 - buy_ratio_4h
+        sflow_pts = 0
+        if buy_ratio_4h <= 47.0:
+            sflow_pts += 10
+        elif buy_ratio_4h <= 49.5:
+            sflow_pts += 4
+        if buy_ratio_24h <= 48.5:
+            sflow_pts += 5
+        if vol_mult >= 1.15:
+            sflow_pts += 5
+        short_score += sflow_pts
+        if sflow_pts >= 15:
+            short_checks.append(("✅", f"Satıcı baskın (4s Satım %{sell_ratio_4h:.1f}, Hacim {vol_mult:.2f}x)"))
+        elif sflow_pts >= 8:
+            short_checks.append(("🟡", f"Satış baskısı orta düzeyde (4s Satım %{sell_ratio_4h:.1f})"))
+        else:
+            short_checks.append(("❌", f"Satıcı baskısı zayıf (4s Satım %{sell_ratio_4h:.1f})"))
+
+        # 6) Fonlama Filtresi (10p)
+        if funding_pct is None:
+            short_score += 5
+            short_checks.append(("🟡", "Fonlama verisi yok (nötr değerlendirildi)"))
+        elif funding_pct >= 0.01:
+            short_score += 10
+            short_checks.append(("✅", f"Fonlama pozitif ({funding_pct:+.4f}%) — Long likidasyon yakıtı"))
+        elif funding_pct >= -0.015:
+            short_score += 7
+            short_checks.append(("✅", f"Fonlama dengeli ({funding_pct:+.4f}%) — Short Squeeze riski düşük"))
+        else:
+            short_score += 0
+            short_checks.append(("❌", f"Fonlama aşırı negatif ({funding_pct:+.4f}%) — Short Squeeze tuzağı"))
+
+        short_score = max(0, min(100, int(short_score)))
+
+        # ==========================================================
+        # ATR TABANLI OTOMATIK STOP-LOSS, TP1, TP2 VE KALDIRAC
+        # ==========================================================
+        atr_pct = (atr_1h / current_price * 100.0) if current_price > 0 else 1.5
+        stop_dist_pct = max(0.8, min(8.0, 1.5 * atr_pct))
+        tp1_dist_pct = stop_dist_pct * 1.35
+        tp2_dist_pct = stop_dist_pct * 2.35
+
+        long_stop = current_price * (1.0 - stop_dist_pct / 100.0)
+        long_tp1 = current_price * (1.0 + tp1_dist_pct / 100.0)
+        long_tp2 = current_price * (1.0 + tp2_dist_pct / 100.0)
+
+        short_stop = current_price * (1.0 + stop_dist_pct / 100.0)
+        short_tp1 = current_price * (1.0 - tp1_dist_pct / 100.0)
+        short_tp2 = current_price * (1.0 - tp2_dist_pct / 100.0)
+
+        # Güvenli kaldıraç: likidasyon mesafesi stop mesafesinin en az 4-5 katı uzakta kalsın
+        safe_lev = int(max(2, min(5, round(20.0 / stop_dist_pct))))
+
+        # Saatlik detay (son 24 saatlik alım-satım grafiği için)
+        hourly_chart = []
+        for _, row_k in last_24.iterrows():
+            ts = datetime.fromtimestamp(row_k["open_time"] / 1000, tz=TR_TZ)
+            tq = float(row_k["quote_vol"])
+            bq = float(row_k["taker_buy_quote"])
+            sq = max(0.0, tq - bq)
+            hourly_chart.append({
+                "Saat (TSİ)": ts.strftime("%H:00"),
+                "Alım (M$)": round(bq / 1e6, 3),
+                "Satım (M$)": round(sq / 1e6, 3),
+            })
+
+        return {
+            "summary": {
+                "CMC Sıra": meta.get("rank", 999),
+                "Coin": sym,
+                "Ad": meta.get("name", sym),
+                "Fiyat_Raw": current_price,
+                "Fiyat": fmt_price(current_price),
+                "24s %": round(ticker["price_chg_24h"], 2),
+                "24s Hacim (M$)": round(vol_24h_q / 1e6, 2),
+                "4s Trend": trend_4h,
+                "RSI (1s)": round(rsi_1h, 1),
+                "Hacim Katı": round(vol_mult, 2),
+                "4s Alım (%)": round(buy_ratio_4h, 1),
+                "24s Alım (%)": round(buy_ratio_24h, 1),
+                "Fonlama (%)": round(funding_pct, 4) if funding_pct is not None else None,
+                "Long Puan": long_score,
+                "Short Puan": short_score,
+                "Stop Mesafesi (%)": round(stop_dist_pct, 2),
+                "Güvenli Kaldıraç": f"{safe_lev}x",
+                "Safe_Lev_Int": safe_lev,
+                "Long Stop_Raw": long_stop,
+                "Long TP1_Raw": long_tp1,
+                "Long TP2_Raw": long_tp2,
+                "Short Stop_Raw": short_stop,
+                "Short TP1_Raw": short_tp1,
+                "Short TP2_Raw": short_tp2,
+                "Long Stop": fmt_price(long_stop),
+                "Long TP1": fmt_price(long_tp1),
+                "Long TP2": fmt_price(long_tp2),
+                "Short Stop": fmt_price(short_stop),
+                "Short TP1": fmt_price(short_tp1),
+                "Short TP2": fmt_price(short_tp2),
+                "Grafik": f"https://www.binance.com/tr/futures/{sym}USDT",
+            },
+            "detail": {
+                "long_checks": long_checks,
+                "short_checks": short_checks,
+                "hourly_chart": hourly_chart,
+                "vwap_24h": vwap_24h,
+                "ema20_1h": ema20_1h,
+                "ema50_1h": ema50_1h,
+                "ema200_1h": ema200_1h,
+                "buy_24h_m": round(buy_24h_q / 1e6, 2),
+                "sell_24h_m": round(sell_24h_q / 1e6, 2),
+            },
+        }
+    except Exception:
+        return None
+
+
+def scan_futures_market(api_key: str, min_vol_m: float, max_coins: int):
+    cmc_map = get_cmc_top500(api_key)
+    base_url = get_working_binance_base()
+    tickers = get_binance_24h_usdt_tickers(base_url)
+    funding_map, funding_src = get_perp_funding_context()
+
+    candidates = []
+    for sym, tk in tickers.items():
+        if sym == "BTC":
+            candidates.append((sym, cmc_map.get(sym, {"rank": 1, "name": "Bitcoin"}), tk))
+            continue
+        if tk["quote_vol_m"] < min_vol_m:
+            continue
+        if cmc_map and sym not in cmc_map:
+            continue
+        meta = cmc_map.get(sym, {"rank": 999, "name": sym})
+        candidates.append((sym, meta, tk))
+
+    # En likit (en yüksek hacimli) coinlere öncelik ver, BTC her zaman dahil
+    candidates.sort(key=lambda x: (0 if x[0] == "BTC" else 1, -x[2]["quote_vol_m"]))
+    candidates = candidates[:max_coins]
+
+    summaries = []
+    details = {}
+
+    progress = st.progress(0, text="Vadeli işlem sinyalleri (4s + 1s + Hacim) hesaplanıyor...")
+    total = len(candidates)
+    session = requests.Session()
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        futures = {
+            executor.submit(
+                analyze_coin, session, base_url, sym, meta, tk, funding_map.get(sym)
+            ): sym
+            for sym, meta, tk in candidates
+        }
+        done = 0
+        for fut in as_completed(futures):
+            done += 1
+            res = fut.result()
+            if res:
+                summaries.append(res["summary"])
+                details[res["summary"]["Coin"]] = res["detail"]
+            if done % 10 == 0 or done == total:
+                progress.progress(
+                    done / max(total, 1),
+                    text=f"Analiz ediliyor: {done}/{total} coin",
+                )
+
+    progress.empty()
+    df = pd.DataFrame(summaries)
+    updated_at = datetime.now(TR_TZ).strftime("%d.%m.%Y %H:%M")
+    return df, details, updated_at, funding_src
+
+
+def render_signal_table(sub_df: pd.DataFrame, side: str):
+    if side == "LONG":
+        cols = [
+            "Coin", "Long Puan", "Fiyat", "24s %", "4s Trend",
+            "4s Alım (%)", "RSI (1s)", "Long Stop", "Long TP1", "Long TP2",
+            "Güvenli Kaldıraç", "Grafik",
+        ]
+        score_col = "Long Puan"
+        stop_col, tp1_col, tp2_col = "Long Stop", "Long TP1", "Long TP2"
+    else:
+        cols = [
+            "Coin", "Short Puan", "Fiyat", "24s %", "4s Trend",
+            "4s Alım (%)", "RSI (1s)", "Short Stop", "Short TP1", "Short TP2",
+            "Güvenli Kaldıraç", "Grafik",
+        ]
+        score_col = "Short Puan"
+        stop_col, tp1_col, tp2_col = "Short Stop", "Short TP1", "Short TP2"
+
+    st.dataframe(
+        sub_df[cols].head(20),
+        use_container_width=True,
+        hide_index=True,
+        height=460,
+        column_config={
+            score_col: st.column_config.ProgressColumn(
+                "Sinyal Puanı",
+                format="%d / 100",
+                min_value=0,
+                max_value=100,
+            ),
+            "24s %": st.column_config.NumberColumn("24s %", format="%+.2f%%"),
+            "4s Alım (%)": st.column_config.NumberColumn("4s Alım", format="%.1f%%"),
+            "RSI (1s)": st.column_config.NumberColumn("RSI", format="%.1f"),
+            stop_col: st.column_config.TextColumn("Stop-Loss"),
+            tp1_col: st.column_config.TextColumn("TP1 (%50)"),
+            tp2_col: st.column_config.TextColumn("TP2 (Ana)"),
+            "Güvenli Kaldıraç": st.column_config.TextColumn("Ön. Kald."),
+            "Grafik": st.column_config.LinkColumn("Binance", display_text="📈 Vadeli"),
+        },
+    )
+
+
+# ==========================================================
+# ARAYUZ BASLANGICI
+# ==========================================================
+st.title("⚡ Binance Vadeli Long & Short Radarı")
+st.caption("Çoklu zaman dilimi (4s + 1s), VWAP, RSI, Taker Emir Akışı ve Fonlama onaylı çift yönlü kaldıraç sistemi")
+
+api_key = ""
+try:
+    api_key = st.secrets["CMC_API_KEY"]
+except Exception:
+    api_key = ""
+
+if not api_key:
+    with st.sidebar:
+        api_key = st.text_input("CoinMarketCap API Anahtarı (Opsiyonel)", type="password")
+
+# Ust Kontrol Cubugu
+c1, c2, c3, c4 = st.columns([1.2, 1.3, 1.3, 1.4])
+with c1:
+    refresh = st.button("🔄 Piyasayı Tara", use_container_width=True, type="primary")
+with c2:
+    min_vol_m = st.selectbox(
+        "Min Hacim",
+        options=[0.4, 1.0, 5.0, 10.0, 25.0],
+        index=1,
+        format_func=format_vol_option,
+        label_visibility="collapsed",
+    )
+with c3:
+    min_score = st.selectbox(
+        "Min Puan",
+        options=[75, 70, 65, 60],
+        index=1,
+        format_func=lambda x: f"Min. {x} Puan",
+        label_visibility="collapsed",
+    )
+with c4:
+    max_coins = st.selectbox(
+        "Tarama Derinliği",
+        options=[80, 150, 220],
+        index=1,
+        format_func=lambda x: f"İlk {x} Likit Coin",
+        label_visibility="collapsed",
+    )
+
+state_key = f"{min_vol_m}_{max_coins}"
+if refresh or "fut_df" not in st.session_state or st.session_state.get("fut_key") != state_key:
+    try:
+        df, details, updated_at, funding_src = scan_futures_market(api_key, min_vol_m, max_coins)
+        st.session_state["fut_df"] = df
+        st.session_state["fut_details"] = details
+        st.session_state["fut_updated"] = updated_at
+        st.session_state["fut_funding_src"] = funding_src
+        st.session_state["fut_key"] = state_key
+    except Exception as e:
+        st.error(f"Veri alınırken hata oluştu: {e}")
+        st.stop()
+
+df = st.session_state["fut_df"]
+details = st.session_state["fut_details"]
+updated_at = st.session_state["fut_updated"]
+funding_src = st.session_state["fut_funding_src"]
+
+if df.empty:
+    st.warning("Taranacak coin bulunamadı. Lütfen hacim filtresini düşürüp tekrar tarayın.")
+    st.stop()
+
+# --- 1. BTC PIYASA PUSULASI ---
+btc_rows = df[df["Coin"] == "BTC"]
+if not btc_rows.empty:
+    btc = btc_rows.iloc[0]
+    btc_trend = btc["4s Trend"]
+    if "Yükseliş" in btc_trend:
+        regime_msg = "🟢 **Piyasa Pusulası (BTC Yükseliş):** Ana yön yukarı. **LONG** sinyallerine öncelik verin; SHORT işlemlerde ekstra seçici olun."
+        st.success(f"{regime_msg} · BTC: `{btc['Fiyat']}` (`{btc['24s %']:+.2f}%`) · RSI: `{btc['RSI (1s)']}`")
+    elif "Düşüş" in btc_trend:
+        regime_msg = "🔴 **Piyasa Pusulası (BTC Düşüş):** Ana yön aşağı. **SHORT** sinyallerine öncelik verin; LONG işlemlerde acele etmeyin."
+        st.error(f"{regime_msg} · BTC: `{btc['Fiyat']}` (`{btc['24s %']:+.2f}%`) · RSI: `{btc['RSI (1s)']}`")
+    else:
+        regime_msg = "🟡 **Piyasa Pusulası (BTC Yatay / Kararsız):** Hem LONG hem SHORT çalışabilir; sadece **75+ puanlı** net sinyalleri seçin."
+        st.warning(f"{regime_msg} · BTC: `{btc['Fiyat']}` (`{btc['24s %']:+.2f}%`) · RSI: `{btc['RSI (1s)']}`")
+
+# Filtrelenmis Long & Short Listeleri
+long_df = df[
+    (df["Long Puan"] >= min_score) & (df["Long Puan"] > df["Short Puan"])
+].sort_values(by=["Long Puan", "24s Hacim (M$)"], ascending=[False, False])
+
+short_df = df[
+    (df["Short Puan"] >= min_score) & (df["Short Puan"] > df["Long Puan"])
+].sort_values(by=["Short Puan", "24s Hacim (M$)"], ascending=[False, False])
+
+st.caption(
+    f"Son tarama: {updated_at} (TSİ) · Taranan coin: {len(df)} · Fonlama kaynağı: {funding_src}"
+)
+
+k1, k2, k3 = st.columns(3)
+k1.metric("🟢 Güçlü LONG Adayı", f"{len(long_df)} coin")
+k2.metric("🔴 Güçlü SHORT Adayı", f"{len(short_df)} coin")
+k3.metric("🎯 Hedef Risk/Ödül", "1 : 2.35 (TP2)")
+
+# --- SEKMELER ---
+tab_long, tab_short, tab_calc, tab_rules = st.tabs([
+    f"🟢 LONG Fırsatları ({len(long_df)})",
+    f"🔴 SHORT Fırsatları ({len(short_df)})",
+    "🧮 Risk Hesaplayıcı & Coin Karnesi",
+    "📘 60 Saniyelik Kurallar",
+])
+
+with tab_long:
+    st.info(
+        "**LONG Kuralı:** 4s + 1s trend yukarı, fiyat 24s VWAP üstünde, aşırı şişmemiş, son 4 saatte alıcılar baskın. "
+        "Her coinin Stop-Loss ve TP1/TP2 seviyeleri volatilitesine (ATR) göre otomatik hesaplanmıştır."
+    )
+    if long_df.empty:
+        st.warning(f"Şu an {min_score}+ puan alan güçlü LONG adayı yok. Piyasa düşüşte olabilir; **SHORT** sekmesine bakabilir veya puan eşiğinden 65 seçebilirsiniz.")
+    else:
+        render_signal_table(long_df, "LONG")
+
+with tab_short:
+    st.info(
+        "**SHORT Kuralı:** 4s + 1s trend aşağı, fiyat 24s VWAP altında, aşırı çakılmamış, son 4 saatte satıcılar baskın. "
+        "Her coinin Stop-Loss ve TP1/TP2 seviyeleri volatilitesine (ATR) göre otomatik hesaplanmıştır."
+    )
+    if short_df.empty:
+        st.warning(f"Şu an {min_score}+ puan alan güçlü SHORT adayı yok. Piyasa yükselişte olabilir; **LONG** sekmesine bakabilir veya puan eşiğinden 65 seçebilirsiniz.")
+    else:
+        render_signal_table(short_df, "SHORT")
+
+with tab_calc:
+    st.subheader("🧮 Kasa & Kaldıraç Risk Hesaplayıcı + Coin Karnesi")
+
+    # En yüksek puanlı coinleri üstte listele
+    ranked_coins = df.assign(
+        MaxPuan=df[["Long Puan", "Short Puan"]].max(axis=1)
+    ).sort_values(by="MaxPuan", ascending=False)["Coin"].tolist()
+
+    col_sel1, col_sel2, col_sel3, col_sel4 = st.columns(4)
+    with col_sel1:
+        sel_coin = st.selectbox("Coin Seçin:", ranked_coins)
+    row = df[df["Coin"] == sel_coin].iloc[0]
+    default_side_idx = 0 if row["Long Puan"] >= row["Short Puan"] else 1
+
+    with col_sel2:
+        sel_side = st.radio("İşlem Yönü:", ["LONG 🟢", "SHORT 🔴"], index=default_side_idx, horizontal=True)
+    with col_sel3:
+        wallet_usd = st.number_input("Toplam Kasanız ($)", min_value=10.0, value=500.0, step=50.0)
+    with col_sel4:
+        risk_pct = st.slider("İşlem Başı Maks. Risk (%)", min_value=0.5, max_value=5.0, value=2.0, step=0.5)
+
+    is_long = sel_side.startswith("LONG")
+    entry_p = float(row["Fiyat_Raw"])
+    stop_p = float(row["Long Stop_Raw"] if is_long else row["Short Stop_Raw"])
+    tp1_p = float(row["Long TP1_Raw"] if is_long else row["Short TP1_Raw"])
+    tp2_p = float(row["Long TP2_Raw"] if is_long else row["Short TP2_Raw"])
+    rec_lev = int(row["Safe_Lev_Int"])
+
+    chosen_lev = st.slider(
+        f"Kaldıraç Seçimi (Bu coin için güvenli öneri: {rec_lev}x — İzole Marjin)",
+        min_value=1,
+        max_value=15,
+        value=rec_lev,
+    )
+    if chosen_lev > 7:
+        st.warning("⚠️ 7x üzeri kaldıraçta ani iğneler likidasyon riskini hızla artırır. İzole marjin ve düşük kaldıraç önerilir.")
+
+    stop_dist = abs(entry_p - stop_p) / entry_p
+    tp1_dist = abs(tp1_p - entry_p) / entry_p
+    tp2_dist = abs(tp2_p - entry_p) / entry_p
+
+    max_loss_usd = wallet_usd * (risk_pct / 100.0)
+    pos_size_usd = max_loss_usd / max(stop_dist, 0.001)
+    margin_needed = pos_size_usd / chosen_lev
+
+    if margin_needed > wallet_usd:
+        margin_needed = wallet_usd
+        pos_size_usd = wallet_usd * chosen_lev
+        actual_loss_usd = pos_size_usd * stop_dist
+        st.info("Not: Kasa sınırına göre pozisyon büyüklüğü otomatik ayarlandı.")
+    else:
+        actual_loss_usd = max_loss_usd
+
+    tp1_profit = pos_size_usd * tp1_dist
+    tp2_profit = pos_size_usd * tp2_dist
+    # Yarısı TP1'de yarısı TP2'de kapanırsa ortalama net kâr:
+    split_profit = (tp1_profit * 0.5) + (tp2_profit * 0.5)
+
+    # Sonuç Kartları
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("İşleme Koyacağınız Marjin", f"${margin_needed:,.2f}", f"{chosen_lev}x İzole")
+    r2.metric("Toplam Pozisyon Büyüklüğü", f"${pos_size_usd:,.2f}", f"Stop: %{stop_dist*100:.2f}")
+    r3.metric("Stop Olursa Maks. Kayıp", f"-${actual_loss_usd:,.2f}", f"-{(actual_loss_usd/wallet_usd)*100:.1f}% kasa", delta_color="inverse")
+    r4.metric("TP1+TP2 Parçalı Kâr", f"+${split_profit:,.2f}", f"Full TP2: +${tp2_profit:,.2f}")
+
+    # Fiyat Planı Kutusu
+    p1, p2, p3, p4 = st.columns(4)
+    p1.metric("Giriş Fiyatı", fmt_price(entry_p))
+    p2.metric("🛑 Stop-Loss", fmt_price(stop_p))
+    p3.metric("🎯 TP1 (%50 Kapat)", fmt_price(tp1_p))
+    p4.metric("🏆 TP2 (Kalan %50)", fmt_price(tp2_p))
+
+    st.link_button(f"📈 {sel_coin}USDT Binance Futures Grafiğini Aç", row["Grafik"], use_container_width=True)
+
+    st.divider()
+    coin_det = details[sel_coin]
+    col_l, col_r = st.columns(2)
+    with col_l:
+        st.markdown(f"### 📋 {sel_coin} — {sel_side} Kriter Karnesi ({row['Long Puan'] if is_long else row['Short Puan']}/100)")
+        checks = coin_det["long_checks"] if is_long else coin_det["short_checks"]
+        for icon, text in checks:
+            st.write(f"{icon} {text}")
+        st.caption(
+            f"24s VWAP: {fmt_price(coin_det['vwap_24h'])} · 1s EMA20: {fmt_price(coin_det['ema20_1h'])} · "
+            f"1s EMA200: {fmt_price(coin_det['ema200_1h'])}"
+        )
+
+    with col_r:
+        st.markdown(f"### 📊 {sel_coin} — Son 24 Saatlik Alım / Satım Akışı")
+        st.caption(f"24s Toplam Alım: {coin_det['buy_24h_m']:.2f} M$ · Satım: {coin_det['sell_24h_m']:.2f} M$")
+        ch_df = pd.DataFrame(coin_det["hourly_chart"]).set_index("Saat (TSİ)")
+        st.bar_chart(ch_df, color=["#00C853", "#FF5252"], use_container_width=True)
+
+with tab_rules:
+    st.subheader("📘 Kaldıraçta Hayatta Kalma ve Kazanç Kuralları")
+    st.markdown(
+        """
+        1. **BTC Pusulasına Ters Gitme:** En üstteki şerit yeşilse önceliğin **LONG**, kırmızıysa önceliğin **SHORT** olsun.
+        2. **70 Puan Altına Girme:** Her saat işlem açmak zorunda değilsin. Kaliteli 2 işlem, rastgele 15 işlemden çok daha fazla kazandırır.
+        3. **Daima İzole (Isolated) Marjin Kullan:** Çapraz (Cross) marjin tek bir hatada tüm kasanı riske atar. İzole marjinde riskin sadece o işleme koyduğun tutarla sınırlıdır.
+        4. **TP1 Gelince İşlemi Bedavaya Çek:** Fiyat **TP1** hedefine ulaştığında pozisyonun **%50'sini kârla kapat** ve Stop-Loss emrini **giriş fiyatına** taşı. Artık o işlemden zarar etmen imkansız olur.
+        5. **Zarardaki İşleme Ekleme Yapma:** Stop-Loss fiyatına gelmiş bir işlemde "biraz daha ekleyeyim ortalama düşsün" demek hesap patlatmanın bir numaralı sebebidir. Stop ol, sıradaki temiz sinyale bak.
+        """
+    )
+    st.warning(
+        "**Yasal ve Risk Hatırlatması:** Bu araç piyasa verilerini otomatik tarayarak teknik analiz ve risk hesabı kolaylığı sağlar; "
+        "kesin kazanç garantisi vermez ve yatırım tavsiyesi değildir. Kaldıraçlı işlemler yüksek anapara kaybı riski taşır."
+    )
