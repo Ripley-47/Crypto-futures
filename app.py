@@ -164,6 +164,209 @@ def get_perp_funding_context():
     return {}, "Sadece Mum & Hacim Verisi"
 
 
+def fmt_usd(val: float) -> str:
+    """Dolar tutarlarını okunaklı kısaltmaya çevirir (örn: $1.45M, $320.5K)."""
+    if val >= 1_000_000:
+        return f"${val / 1_000_000:.2f}M"
+    if val >= 1_000:
+        return f"${val / 1_000:.1f}K"
+    return f"${val:,.0f}"
+
+
+def summarize_orderbook(raw_bids: list, raw_asks: list, band_pct: float = 2.0):
+    """Ham alış/satış emirlerinden fiyat bandındaki dengeyi ve en büyük 5 duvarı çıkarır."""
+    try:
+        bids = sorted(
+            [(float(p), float(q), float(p) * float(q)) for p, q in raw_bids if float(p) > 0 and float(q) > 0],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+        asks = sorted(
+            [(float(p), float(q), float(p) * float(q)) for p, q in raw_asks if float(p) > 0 and float(q) > 0],
+            key=lambda x: x[0],
+        )
+        if not bids or not asks:
+            return None
+
+        best_bid, best_ask = bids[0][0], asks[0][0]
+        mid = (best_bid + best_ask) / 2.0
+        spread_pct = ((best_ask - best_bid) / mid * 100.0) if mid > 0 else 0.0
+
+        low_lim = mid * (1.0 - band_pct / 100.0)
+        high_lim = mid * (1.0 + band_pct / 100.0)
+
+        bids_in = [b for b in bids if b[0] >= low_lim] or bids
+        asks_in = [a for a in asks if a[0] <= high_lim] or asks
+
+        bid_usd = sum(b[2] for b in bids_in)
+        ask_usd = sum(a[2] for a in asks_in)
+        total_usd = bid_usd + ask_usd
+        buy_pct = (bid_usd / total_usd * 100.0) if total_usd > 0 else 50.0
+
+        top_bids = sorted(bids_in, key=lambda x: x[2], reverse=True)[:5]
+        top_asks = sorted(asks_in, key=lambda x: x[2], reverse=True)[:5]
+
+        bid_walls = [
+            {"Fiyat": fmt_price(p), "Tutar": fmt_usd(u), "Uzaklık": f"{((p - mid) / mid * 100):+.2f}%"}
+            for p, _, u in top_bids
+        ]
+        ask_walls = [
+            {"Fiyat": fmt_price(p), "Tutar": fmt_usd(u), "Uzaklık": f"{((p - mid) / mid * 100):+.2f}%"}
+            for p, _, u in top_asks
+        ]
+
+        return {
+            "mid": mid,
+            "spread_pct": spread_pct,
+            "bid_usd": bid_usd,
+            "ask_usd": ask_usd,
+            "buy_pct": round(buy_pct, 1),
+            "bid_walls": bid_walls,
+            "ask_walls": ask_walls,
+        }
+    except Exception:
+        return None
+
+
+def fetch_spot_and_futures_orderbook(base_url: str, sym: str, band_pct: float = 2.0):
+    """Seçili coinin Binance Spot ve Vadeli (Futures) emir tahtasını canlı çeker."""
+    pair = f"{sym}USDT"
+    spot_ob, fut_ob = None, None
+    fut_source = "Bulunamadı"
+
+    # 1) Binance Spot Emir Tahtası
+    try:
+        r_spot = requests.get(
+            f"{base_url}/api/v3/depth",
+            params={"symbol": pair, "limit": 200},
+            timeout=8,
+        )
+        if r_spot.status_code == 200:
+            d = r_spot.json()
+            spot_ob = summarize_orderbook(d.get("bids", []), d.get("asks", []), band_pct)
+    except Exception:
+        spot_ob = None
+
+    # 2) Binance Vadeli (Futures) Emir Tahtası
+    try:
+        r_fut = requests.get(
+            "https://fapi.binance.com/fapi/v1/depth",
+            params={"symbol": pair, "limit": 200},
+            timeout=5,
+        )
+        if r_fut.status_code == 200:
+            d = r_fut.json()
+            fut_ob = summarize_orderbook(d.get("bids", []), d.get("asks", []), band_pct)
+            if fut_ob:
+                fut_source = "Binance Vadeli (Futures)"
+    except Exception:
+        fut_ob = None
+
+    # Sunucu bölge kısıtına (HTTP 451) takılırsa küresel vadeli yedeğine geç
+    if fut_ob is None:
+        try:
+            r_hl = requests.post(
+                "https://api.hyperliquid.xyz/info",
+                json={"type": "l2Book", "coin": sym},
+                timeout=6,
+            )
+            if r_hl.status_code == 200:
+                levels = r_hl.json().get("levels", [])
+                if isinstance(levels, list) and len(levels) == 2:
+                    hl_bids = [(x["px"], x["sz"]) for x in levels[0]]
+                    hl_asks = [(x["px"], x["sz"]) for x in levels[1]]
+                    fut_ob = summarize_orderbook(hl_bids, hl_asks, band_pct)
+                    if fut_ob:
+                        fut_source = "Hyperliquid Vadeli (Binance bölge yedeği)"
+        except Exception:
+            fut_ob = None
+
+    return {
+        "spot": spot_ob,
+        "futures": fut_ob,
+        "futures_src": fut_source,
+        "fetched_at": datetime.now(TR_TZ).strftime("%H:%M:%S"),
+    }
+
+
+def interpret_orderbooks(spot_ob, fut_ob):
+    """Spot ve Vadeli tahta dengesini kıyaslayıp sade bir piyasa yorumu üretir."""
+    if spot_ob and fut_ob:
+        s, f = spot_ob["buy_pct"], fut_ob["buy_pct"]
+        if s >= 55 and f >= 55:
+            return (
+                "success",
+                "🟢 Çift Onaylı Alıcı Desteği (Spot + Vadeli Güçlü)",
+                "Hem spot gerçek alıcılar hem vadeli tahta alış tarafında ağır basıyor. LONG için en sağlıklı zemin.",
+            )
+        if s <= 45 and f <= 45:
+            return (
+                "error",
+                "🔴 Çift Onaylı Satıcı Duvarı (Spot + Vadeli Baskılı)",
+                "Hem spot hem vadeli tahtada satış duvarları ağır basıyor. SHORT için güçlü zemin, LONG için riskli.",
+            )
+        if s >= 55 and f <= 45:
+            return (
+                "warning",
+                "🟡 Spot Alıyor, Vadeli Satıyor (Short Sıkışma Adayı)",
+                "Spot tahtada alıcı desteği varken vadelide satıcılar birikmiş. Yukarı kırılımda sert tepki gelebilir.",
+            )
+        if s <= 45 and f >= 55:
+            return (
+                "warning",
+                "⚠️ Dikkat: Vadeli Alıyor, Spot Satıyor (Long Tuzağı Riski)",
+                "Spot satarken sadece vadelide kaldıraçlı alış yığılıyor. Aşağı sert likidasyon iğnesi riski yüksek.",
+            )
+        return (
+            "info",
+            "⚪ Dengeli Tahta (Net Üstünlük Yok)",
+            "Spot ve vadeli tahtada alıcı-satıcı dengede. Büyük destek veya direnç duvarının kırılımı beklenmeli.",
+        )
+
+    if spot_ob:
+        s = spot_ob["buy_pct"]
+        side_txt = "alıcı ağırlıklı" if s >= 55 else ("satıcı ağırlıklı" if s <= 45 else "dengeli")
+        return (
+            "info",
+            f"ℹ️ Yalnızca Spot Tahta Okundu (Spot %{s:.1f} — {side_txt})",
+            "Bu coin için vadeli tahta verisine ulaşılamadı; spot duvarları üzerinden destek/direnç takibi yapabilirsiniz.",
+        )
+    return ("error", "❌ Tahta Verisi Alınamadı", "Lütfen birkaç saniye sonra 'Tahtayı Yenile' butonuna dokunun.")
+
+
+def render_orderbook_panel(title: str, ob: dict | None, subtitle: str = ""):
+    """Spot veya Vadeli tahtayı tek şablonla sade ve anlaşılır biçimde çizer."""
+    st.markdown(f"### {title}")
+    if subtitle:
+        st.caption(subtitle)
+    if not ob:
+        st.warning("Bu piyasa için tahta verisi bulunamadı.")
+        return
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("🟢 Alış Toplamı", fmt_usd(ob["bid_usd"]))
+    m2.metric("🔴 Satış Toplamı", fmt_usd(ob["ask_usd"]))
+    m3.metric("⚖️ Alış Baskısı", f"%{ob['buy_pct']:.1f}", f"Makas: %{ob['spread_pct']:.3f}")
+
+    st.progress(min(1.0, max(0.0, ob["buy_pct"] / 100.0)), text=f"Alıcı %{ob['buy_pct']:.1f}  |  Satıcı %{100 - ob['buy_pct']:.1f}")
+
+    top_sup = ob["bid_walls"][0] if ob["bid_walls"] else None
+    top_res = ob["ask_walls"][0] if ob["ask_walls"] else None
+    if top_sup and top_res:
+        st.info(
+            f"**En Güçlü Destek:** `{top_sup['Fiyat']}` (**{top_sup['Tutar']}**, {top_sup['Uzaklık']}) · "
+            f"**En Güçlü Direnç:** `{top_res['Fiyat']}` (**{top_res['Tutar']}**, {top_res['Uzaklık']})"
+        )
+
+    c_bid, c_ask = st.columns(2)
+    with c_bid:
+        st.markdown("**🟢 En Büyük 5 Alış Duvarı (Destek)**")
+        st.dataframe(pd.DataFrame(ob["bid_walls"]), use_container_width=True, hide_index=True)
+    with c_ask:
+        st.markdown("**🔴 En Büyük 5 Satış Duvarı (Direnç)**")
+        st.dataframe(pd.DataFrame(ob["ask_walls"]), use_container_width=True, hide_index=True)
+
+
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.clip(lower=0.0)
@@ -761,9 +964,10 @@ k2.metric("🔴 Güçlü SHORT Adayı", f"{len(short_df)} coin")
 k3.metric("🎯 Hedef Risk/Ödül", "1 : 2.35 (TP2)")
 
 # --- SEKMELER ---
-tab_long, tab_short, tab_calc, tab_rules = st.tabs([
+tab_long, tab_short, tab_ob, tab_calc, tab_rules = st.tabs([
     f"🟢 LONG Fırsatları ({len(long_df)})",
     f"🔴 SHORT Fırsatları ({len(short_df)})",
+    "📚 Spot & Vadeli Tahta",
     "🧮 Risk Hesaplayıcı & Coin Karnesi",
     "📘 60 Saniyelik Kurallar",
 ])
@@ -787,6 +991,51 @@ with tab_short:
         st.warning(f"Şu an {min_score}+ puan alan güçlü SHORT adayı yok. Piyasa yükselişte olabilir; **LONG** sekmesine bakabilir veya puan eşiğinden 65 seçebilirsiniz.")
     else:
         render_signal_table(short_df, "SHORT")
+
+with tab_ob:
+    st.subheader("📚 Canlı Spot & Vadeli Alım-Satım Tahtası (Balina Duvarları)")
+    ranked_ob_coins = df.assign(
+        MaxPuan=df[["Long Puan", "Short Puan"]].max(axis=1)
+    ).sort_values(by="MaxPuan", ascending=False)["Coin"].tolist()
+
+    ob_c1, ob_c2, ob_c3 = st.columns([2, 1.5, 1.5])
+    with ob_c1:
+        ob_coin = st.selectbox("Tahtasını Okumak İstediğiniz Coin:", ranked_ob_coins, key="ob_coin_select")
+    with ob_c2:
+        ob_band = st.selectbox(
+            "Derinlik Bandı",
+            options=[0.5, 1.0, 2.0, 5.0],
+            index=2,
+            format_func=lambda x: f"Fiyata ±%{x} Mesafe",
+            key="ob_band_select",
+        )
+    with ob_c3:
+        st.write("")
+        ob_refresh = st.button("🔄 Tahtayı Canlı Yenile", use_container_width=True, type="primary")
+
+    ob_cache_key = f"{ob_coin}_{ob_band}"
+    if ob_refresh or st.session_state.get("ob_key") != ob_cache_key:
+        with st.spinner(f"{ob_coin} Spot ve Vadeli emir tahtası okunuyor..."):
+            base_url = get_working_binance_base()
+            st.session_state["ob_data"] = fetch_spot_and_futures_orderbook(base_url, ob_coin, ob_band)
+            st.session_state["ob_key"] = ob_cache_key
+
+    ob_data = st.session_state["ob_data"]
+    spot_ob, fut_ob = ob_data["spot"], ob_data["futures"]
+
+    st.caption(
+        f"**{ob_coin}USDT** · Son tahta çekimi: `{ob_data['fetched_at']} (TSİ)` · "
+        f"Derinlik bandı: `±%{ob_band}` · Vadeli kaynak: `{ob_data['futures_src']}`"
+    )
+
+    level, verdict_title, verdict_desc = interpret_orderbooks(spot_ob, fut_ob)
+    getattr(st, level)(f"**{verdict_title}** — {verdict_desc}")
+
+    col_spot, col_fut = st.columns(2)
+    with col_spot:
+        render_orderbook_panel("🏦 Binance Spot Tahtası", spot_ob, "Gerçek alım-satım (nakit) emirleri")
+    with col_fut:
+        render_orderbook_panel("⚡ Vadeli (Futures) Tahtası", fut_ob, ob_data["futures_src"])
 
 with tab_calc:
     st.subheader("🧮 Kasa & Kaldıraç Risk Hesaplayıcı + Coin Karnesi")
