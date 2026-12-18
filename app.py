@@ -165,7 +165,9 @@ def get_perp_funding_context():
 
 
 def fmt_usd(val: float) -> str:
-    """Dolar tutarlarını okunaklı kısaltmaya çevirir (örn: $1.45M, $320.5K)."""
+    """Dolar tutarlarını okunaklı kısaltmaya çevirir (örn: $4.25B, $1.45M, $320.5K)."""
+    if val >= 1_000_000_000:
+        return f"${val / 1_000_000_000:.2f}B"
     if val >= 1_000_000:
         return f"${val / 1_000_000:.2f}M"
     if val >= 1_000:
@@ -365,6 +367,186 @@ def render_orderbook_panel(title: str, ob: dict | None, subtitle: str = ""):
     with c_ask:
         st.markdown("**🔴 En Büyük 5 Satış Duvarı (Direnç)**")
         st.dataframe(pd.DataFrame(ob["ask_walls"]), use_container_width=True, hide_index=True)
+
+
+def _fetch_single_btc_exchange(name: str):
+    """Tek bir büyük borsadan canlı BTC vadeli faiz oranı (8s %) ve açık pozisyon ($) çeker."""
+    try:
+        mark, idx, fr_8h_pct, oi_usd, ls_long = 0.0, 0.0, None, 0.0, None
+        if name == "Binance":
+            p = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT", timeout=4).json()
+            o = requests.get("https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT", timeout=4).json()
+            mark, idx = float(p["markPrice"]), float(p["indexPrice"])
+            fr_8h_pct = float(p["lastFundingRate"]) * 100.0
+            oi_usd = float(o["openInterest"]) * mark
+            try:
+                ls = requests.get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=1h&limit=1", timeout=3).json()
+                if ls:
+                    ls_long = float(ls[0]["longAccount"]) * 100.0
+            except Exception:
+                pass
+        elif name == "Bybit":
+            d = requests.get("https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT", timeout=4).json()["result"]["list"][0]
+            mark, idx = float(d["markPrice"]), float(d["indexPrice"])
+            fr_8h_pct = float(d["fundingRate"]) * 100.0
+            oi_usd = float(d["openInterestValue"])
+            try:
+                ls = requests.get("https://api.bybit.com/v5/market/account-ratio?category=linear&symbol=BTCUSDT&period=1h&limit=1", timeout=3).json()["result"]["list"]
+                if ls:
+                    ls_long = float(ls[0]["buyRatio"]) * 100.0
+            except Exception:
+                pass
+        elif name == "OKX":
+            fr = requests.get("https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP", timeout=4).json()["data"][0]
+            oi = requests.get("https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP", timeout=4).json()["data"][0]
+            mp = requests.get("https://www.okx.com/api/v5/public/mark-price?instType=SWAP&instId=BTC-USDT-SWAP", timeout=4).json()["data"][0]
+            mark = float(mp["markPx"])
+            fr_8h_pct = float(fr["fundingRate"]) * 100.0
+            oi_usd = float(oi.get("oiUsd") or (float(oi.get("oiCcy", 0)) * mark))
+            try:
+                ls = requests.get("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy=BTC&period=1H", timeout=3).json().get("data", [])
+                if ls:
+                    ratio = float(ls[0][1])
+                    ls_long = (ratio / (1.0 + ratio)) * 100.0
+            except Exception:
+                pass
+        elif name == "Bitget":
+            d = requests.get("https://api.bitget.com/api/v2/mix/market/ticker?symbol=BTCUSDT&productType=USDT-FUTURES", timeout=4).json()["data"][0]
+            mark, idx = float(d["markPrice"]), float(d["indexPrice"])
+            fr_8h_pct = float(d["fundingRate"]) * 100.0
+            oi_usd = float(d["holdingAmount"]) * mark
+        elif name == "Gate.io":
+            d = requests.get("https://api.gateio.ws/api/v4/futures/usdt/contracts/BTC_USDT", timeout=4).json()
+            mark, idx = float(d["mark_price"]), float(d["index_price"])
+            fr_8h_pct = float(d["funding_rate"]) * 100.0
+            oi_usd = float(d["position_size"]) * float(d["quanto_multiplier"]) * mark
+        elif name == "Deribit":
+            d = requests.get("https://www.deribit.com/api/v2/public/ticker?instrument_name=BTC-PERPETUAL", timeout=4).json()["result"]
+            mark, idx = float(d["mark_price"]), float(d["index_price"])
+            fr_8h_pct = float(d["funding_8h"]) * 100.0
+            oi_usd = float(d["open_interest"])
+        elif name == "KuCoin":
+            d = requests.get("https://api-futures.kucoin.com/api/v1/contracts/XBTUSDTM", timeout=4).json()["data"]
+            mark, idx = float(d["markPrice"]), float(d["indexPrice"])
+            fr_8h_pct = float(d["fundingFeeRate"]) * 100.0
+            oi_usd = float(d["openInterest"]) * float(d["multiplier"]) * mark
+        elif name == "Hyperliquid":
+            payload = requests.post("https://api.hyperliquid.xyz/info", json={"type": "metaAndAssetCtxs"}, timeout=5).json()
+            for u, ctx in zip(payload[0]["universe"], payload[1]):
+                if str(u.get("name", "")).upper() == "BTC":
+                    mark, idx = float(ctx["markPx"]), float(ctx["oraclePx"])
+                    fr_8h_pct = float(ctx["funding"]) * 8.0 * 100.0
+                    oi_usd = float(ctx["openInterest"]) * mark
+                    break
+
+        if fr_8h_pct is None or mark <= 0 or oi_usd <= 0 or abs(fr_8h_pct) > 5.0:
+            return None
+
+        return {
+            "Borsa": name,
+            "mark": mark,
+            "basis_pct": ((mark - idx) / idx * 100.0) if idx > 0 else None,
+            "fr_8h_pct": fr_8h_pct,
+            "apr_pct": fr_8h_pct * 3.0 * 365.0,
+            "oi_usd": oi_usd,
+            "ls_long": ls_long,
+        }
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_btc_global_futures():
+    """En büyük vadeli borsaları paralel tarayıp CoinGlass tarzı OI-ağırlıklı özet çıkarır."""
+    exchanges = ["Binance", "Bybit", "OKX", "Bitget", "Gate.io", "Deribit", "KuCoin", "Hyperliquid"]
+    rows = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for res in ex.map(_fetch_single_btc_exchange, exchanges):
+            if res:
+                rows.append(res)
+
+    if not rows:
+        return None
+
+    rows.sort(key=lambda x: x["oi_usd"], reverse=True)
+    total_oi = sum(r["oi_usd"] for r in rows)
+    weighted_fr = sum(r["oi_usd"] * r["fr_8h_pct"] for r in rows) / total_oi
+    avg_mark = sum(r["oi_usd"] * r["mark"] for r in rows) / total_oi
+    basis_vals = [r["basis_pct"] for r in rows if r["basis_pct"] is not None]
+    ls_vals = [r["ls_long"] for r in rows if r["ls_long"] is not None]
+
+    return {
+        "rows": rows,
+        "total_oi": total_oi,
+        "weighted_fr": weighted_fr,
+        "weighted_apr": weighted_fr * 3.0 * 365.0,
+        "avg_mark": avg_mark,
+        "avg_basis": sum(basis_vals) / len(basis_vals) if basis_vals else None,
+        "avg_ls_long": sum(ls_vals) / len(ls_vals) if ls_vals else None,
+        "updated_at": datetime.now(TR_TZ).strftime("%H:%M:%S"),
+    }
+
+
+def evaluate_btc_futures_signal(hub: dict, btc_row):
+    """Fonlama, prim, hesap oranı ve BTC trendini birleştirip net ALIM / SATIM / BEKLE kararı üretir."""
+    score = 0.0
+    reasons = []
+    fr = hub["weighted_fr"]
+
+    # 1) OI-Ağırlıklı Faiz Oranı (CoinGlass ana göstergesi)
+    if fr <= -0.005:
+        score += 2.0
+        reasons.append(f"🟢 **Faiz oranı negatif (`{fr:+.4f}%`):** Shortçular Longçulara faiz ödüyor. Short sıkışması (yukarı sert tepki) potansiyeli yüksek.")
+    elif fr <= 0.015:
+        score += 0.5
+        reasons.append(f"🟢 **Faiz oranı sağlıklı (`{fr:+.4f}%`):** Piyasada aşırı kaldıraç şişmesi yok; trend yönüne uyulabilir.")
+    elif fr <= 0.035:
+        score -= 1.0
+        reasons.append(f"🟡 **Faiz oranı ısınmış (`{fr:+.4f}%`):** Long tarafı kalabalıklaşıyor; tepeden Long açmak riskli.")
+    else:
+        score -= 2.5
+        reasons.append(f"🔴 **Faiz oranı aşırı yüksek (`{fr:+.4f}%`):** Herkes Long'da ve yüksek faiz ödüyor. Sert düşüş / Long temizliği riski çok yüksek.")
+
+    # 2) BTC 4s Ana Trend & 4s Emir Akışı
+    if btc_row is not None:
+        trend = str(btc_row["4s Trend"])
+        buy_4h = float(btc_row["4s Alım (%)"])
+        if "Yükseliş" in trend:
+            score += 1.5 if buy_4h >= 51.0 else 1.0
+            reasons.append(f"🟢 **BTC 4s Trendi Yükselişte** (4s Alıcı oranı `%{buy_4h:.1f}`).")
+        elif "Düşüş" in trend:
+            score -= 1.5 if buy_4h <= 49.0 else 1.0
+            reasons.append(f"🔴 **BTC 4s Trendi Düşüşte** (4s Satıcı oranı `%{100 - buy_4h:.1f}`).")
+        else:
+            reasons.append(f"🟡 **BTC 4s Trendi Yatay** (4s Alıcı oranı `%{buy_4h:.1f}`).")
+
+    # 3) Long/Short Hesap Oranı (Kalabalık göstergesi - ters indikatör)
+    if hub["avg_ls_long"] is not None:
+        ls = hub["avg_ls_long"]
+        if ls >= 64.0:
+            score -= 1.0
+            reasons.append(f"🔴 **Kalabalık aşırı Long'da (`%{ls:.1f}`):** Küçük yatırımcı tek yöne yığıldığında tersine temizlik sık görülür.")
+        elif ls <= 42.0:
+            score += 1.0
+            reasons.append(f"🟢 **Kalabalık aşırı Short'ta (Long `%{ls:.1f}`):** Yukarı doğru Short likidasyon yakıtı birikmiş.")
+        else:
+            reasons.append(f"⚪ **Long/Short Hesap Oranı Dengeli:** `%{ls:.1f}` Long / `%{100 - ls:.1f}` Short.")
+
+    # 4) Vadeli - Spot Prim Farkı
+    if hub["avg_basis"] is not None:
+        b = hub["avg_basis"]
+        if b > 0.08:
+            score -= 0.5
+            reasons.append(f"🟡 **Vadeli Fiyat Spotun Üstünde (`{b:+.3f}%` prim):** Kaldıraçlı Long iştahı yüksek.")
+        elif b < -0.05:
+            score += 0.5
+            reasons.append(f"🟢 **Vadeli Fiyat Spotun Altında (`{b:+.3f}%` iskonto):** Vadeli piyasada panik/indirim var.")
+
+    if score >= 2.0:
+        return "success", "🟢 ALIM (LONG) ÖNCELİKLİ", "Faiz oranı ve piyasa yapısı alım tarafını destekliyor. Destek yakınında düşük kaldıraçlı LONG aranabilir.", reasons
+    if score <= -2.0:
+        return "error", "🔴 SATIM (SHORT) ÖNCELİKLİ", "Faiz baskısı veya düşüş trendi satım tarafını öne çıkarıyor. Direnç yakınında SHORT veya kâr alma düşünülebilir.", reasons
+    return "warning", "🟡 BEKLE / NÖTR BÖLGE", "Faiz oranı ile piyasa yönü tam hizalanmadı. Net yön veya aşırı faiz oluşana kadar acele işlem açmayın.", reasons
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -964,12 +1146,13 @@ k2.metric("🔴 Güçlü SHORT Adayı", f"{len(short_df)} coin")
 k3.metric("🎯 Hedef Risk/Ödül", "1 : 2.35 (TP2)")
 
 # --- SEKMELER ---
-tab_long, tab_short, tab_ob, tab_calc, tab_rules = st.tabs([
-    f"🟢 LONG Fırsatları ({len(long_df)})",
-    f"🔴 SHORT Fırsatları ({len(short_df)})",
+tab_long, tab_short, tab_btc, tab_ob, tab_calc, tab_rules = st.tabs([
+    f"🟢 LONG ({len(long_df)})",
+    f"🔴 SHORT ({len(short_df)})",
+    "🏦 BTC Vadeli (Faiz)",
     "📚 Spot & Vadeli Tahta",
-    "🧮 Risk Hesaplayıcı & Coin Karnesi",
-    "📘 60 Saniyelik Kurallar",
+    "🧮 Risk Hesaplayıcı",
+    "📘 Kurallar",
 ])
 
 with tab_long:
@@ -991,6 +1174,72 @@ with tab_short:
         st.warning(f"Şu an {min_score}+ puan alan güçlü SHORT adayı yok. Piyasa yükselişte olabilir; **LONG** sekmesine bakabilir veya puan eşiğinden 65 seçebilirsiniz.")
     else:
         render_signal_table(short_df, "SHORT")
+
+with tab_btc:
+    b_top1, b_top2 = st.columns([3, 1.3])
+    with b_top1:
+        st.subheader("🏦 BTC Vadeli Küresel Borsa Özeti (CoinGlass Tarzı)")
+    with b_top2:
+        if st.button("🔄 Borsa Faizlerini Yenile", use_container_width=True, type="primary"):
+            fetch_btc_global_futures.clear()
+
+    with st.spinner("Büyük vadeli borsalardan canlı BTC faiz ve açık pozisyon verileri çekiliyor..."):
+        btc_hub = fetch_btc_global_futures()
+
+    if not btc_hub:
+        st.error("Vadeli borsalardan şu an veri alınamadı. Lütfen birkaç saniye sonra tekrar deneyin.")
+    else:
+        btc_cur = btc_rows.iloc[0] if not btc_rows.empty else None
+        lvl, decision_title, decision_sub, decision_reasons = evaluate_btc_futures_signal(btc_hub, btc_cur)
+
+        getattr(st, lvl)(f"### Karar: {decision_title}\n{decision_sub}")
+
+        # 4 Ana Metrik
+        m1, m2, m3, m4 = st.columns(4)
+        who_pays = "Long → Short öder" if btc_hub["weighted_fr"] >= 0 else "Short → Long öder"
+        m1.metric("💰 Ağırlıklı Faiz (8s)", f"{btc_hub['weighted_fr']:+.4f}%", f"Yıllık {btc_hub['weighted_apr']:+.1f}% · {who_pays}")
+        m2.metric("📊 Toplam Açık Pozisyon", fmt_usd(btc_hub["total_oi"]), f"{len(btc_hub['rows'])} büyük borsa")
+        if btc_hub["avg_ls_long"] is not None:
+            m3.metric("⚖️ Long / Short Hesap", f"%{btc_hub['avg_ls_long']:.1f} Long", f"%{100 - btc_hub['avg_ls_long']:.1f} Short")
+        else:
+            basis_txt = f"{btc_hub['avg_basis']:+.3f}%" if btc_hub["avg_basis"] is not None else "-"
+            m3.metric("📐 Vadeli - Spot Primi", basis_txt, "Ort. Makas")
+        m4.metric("₿ BTC Vadeli Ort. Fiyat", fmt_price(btc_hub["avg_mark"]), f"Saat: {btc_hub['updated_at']} TSİ")
+
+        st.markdown("#### 🔍 Neden Bu Karar Çıktı?")
+        for r_txt in decision_reasons:
+            st.write(r_txt)
+
+        # Borsa Karşılaştırma Tablosu
+        st.markdown("#### 🌐 En Büyük Borsalarda Canlı BTC Vadeli Tablosu")
+        ex_table = pd.DataFrame([
+            {
+                "Borsa": r["Borsa"],
+                "Vadeli Fiyat": fmt_price(r["mark"]),
+                "Faiz Oranı (8s %)": round(r["fr_8h_pct"], 4),
+                "Yıllık Faiz (%)": round(r["apr_pct"], 1),
+                "Açık Pozisyon": fmt_usd(r["oi_usd"]),
+                "Kim Faiz Ödüyor?": "Long → Short" if r["fr_8h_pct"] >= 0 else "Short → Long",
+            }
+            for r in btc_hub["rows"]
+        ])
+        st.dataframe(
+            ex_table,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Faiz Oranı (8s %)": st.column_config.NumberColumn("Faiz (8s)", format="%+.4f%%"),
+                "Yıllık Faiz (%)": st.column_config.NumberColumn("Yıllık (APR)", format="%+.1f%%"),
+            },
+        )
+
+        st.info(
+            "**Faiz Oranı (Funding Rate) 10 Saniyede Nasıl Okunur?**\n"
+            "• **Negatif (-):** Short açanlar çok kalabalık → **Short sıkışması (ALIM / LONG)** fırsatı doğabilir.\n"
+            "• **%0.00 ile +%0.015 arası:** Normal ve sağlıklı piyasa → BTC trendi hangi yöndeyse o yönde kalın.\n"
+            "• **+%0.030 ve üzeri:** Herkes kaldıraçlı Long'da → **Tepeden yakalanma / sert düşüş (SATIM / SHORT)** riski artar."
+        )
+        st.link_button("🌐 CoinGlass Canlı BTC Fonlama Sayfasıyla Kıyasla", "https://www.coinglass.com/FundingRate", use_container_width=True)
 
 with tab_ob:
     st.subheader("📚 Canlı Spot & Vadeli Alım-Satım Tahtası (Balina Duvarları)")
